@@ -1,301 +1,859 @@
+import asyncio
+import os
+from datetime import datetime
+from pathlib import Path
+
 import discord
-from discord.app_commands import checks
 from discord.ext import commands
+from dotenv import load_dotenv
 
 import apiClass
-import main
-import json
-import os
-from dotenv import load_dotenv
-import datetime
-from datetime import datetime
-import requests
+import database
+
+
 load_dotenv()
 
-# === Rank-navne ===
 RANK_NAMES = [
-    "Copper", "Bronze", "Silver", "Gold", "Platinum", "Emerald", "Diamond", "Champion"
+    "Copper",
+    "Bronze",
+    "Silver",
+    "Gold",
+    "Platinum",
+    "Emerald",
+    "Diamond",
+    "Champion",
 ]
-
-try:
-    with open("jsons/users.json") as f:
-        linked_users = json.load(f)
-except (FileNotFoundError, json.JSONDecodeError):
-    linked_users = {}
-
-
-def save_links():
-    with open("jsons/users.json", "w") as f:
-        json.dump(linked_users, f, indent=4)
-
-apiKey = os.getenv("APIKEY")
-
-Ejerid = 1416884702370988052
+BAN_CHECK_ROLE_ID = int(os.getenv("BAN_CHECK_ROLE_ID", "1154730280104509502"))
+LEADERBOARD_PAGE_SIZE = 10
+LEADERBOARD_CONCURRENCY = max(
+    1,
+    int(os.getenv("R6DATA_MAX_CONCURRENT_REQUESTS", "4")),
+)
+RANK_ORDER = {
+    rank.casefold(): position
+    for position, rank in enumerate(RANK_NAMES)
+}
 
 
-# Delay mellem batches
+def _number(value) -> float | None:
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.replace(",", "").strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _rank_position(rank_name: str) -> int:
+    rank_parts = rank_name.replace("-", " ").split()
+    if not rank_parts:
+        return -1
+    rank_tier = rank_parts[0].casefold()
+    return RANK_ORDER.get(rank_tier, -1)
+
+
+def _sort_leaderboard_entries(
+    entries: list[dict],
+    category: str,
+) -> None:
+    entries.sort(
+        key=lambda entry: entry["ubisoft_name"].casefold()
+    )
+    if category == "kd":
+        entries.sort(
+            key=lambda entry: (
+                entry["kd"] is not None,
+                entry["kd"] if entry["kd"] is not None else -1,
+            ),
+            reverse=True,
+        )
+        return
+
+    entries.sort(
+        key=lambda entry: (
+            _rank_position(entry["rank_name"]),
+            entry["points"] is not None,
+            entry["points"] if entry["points"] is not None else -1,
+        ),
+        reverse=True,
+    )
+
+
+class LeaderboardView(discord.ui.View):
+    def __init__(
+        self,
+        author_id: int,
+        guild_name: str,
+        category: str,
+        entries: list[dict],
+        failed_count: int,
+    ):
+        super().__init__(timeout=180, disable_on_timeout=True)
+        self.author_id = author_id
+        self.guild_name = guild_name
+        self.category = category
+        self.entries = entries
+        self.failed_count = failed_count
+        self.current_page = 0
+        self.page_count = max(
+            1,
+            (
+                len(entries) + LEADERBOARD_PAGE_SIZE - 1
+            ) // LEADERBOARD_PAGE_SIZE,
+        )
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        self.previous_button.disabled = self.current_page == 0
+        self.next_button.disabled = (
+            self.current_page >= self.page_count - 1
+        )
+
+    def build_embed(self) -> discord.Embed:
+        start = self.current_page * LEADERBOARD_PAGE_SIZE
+        page_entries = self.entries[
+            start:start + LEADERBOARD_PAGE_SIZE
+        ]
+        lines = []
+        for offset, entry in enumerate(page_entries, start=start + 1):
+            ubisoft_name = discord.utils.escape_markdown(
+                entry["ubisoft_name"]
+            )
+            if self.category == "kd":
+                kd = entry["kd"]
+                result = f"**{kd:.2f} KD**" if kd is not None else "**N/A**"
+            else:
+                points = entry["points"]
+                points_text = (
+                    f"{points:,.0f} RP" if points is not None else "N/A"
+                )
+                result = (
+                    f"**{entry['rank_name']}** - **{points_text}**"
+                )
+            lines.append(
+                f"**{offset}.** {ubisoft_name} - {result}"
+            )
+
+        title_category = "KD" if self.category == "kd" else "Rank"
+        embed = discord.Embed(
+            title=f"{self.guild_name} {title_category} Leaderboard",
+            description="\n".join(lines),
+            color=discord.Color.gold(),
+        )
+        footer = (
+            f"Page {self.current_page + 1}/{self.page_count} | "
+            f"{len(self.entries)} linked players"
+        )
+        if self.failed_count:
+            footer += f" | {self.failed_count} stats unavailable"
+        embed.set_footer(text=footer)
+        return embed
+
+    async def interaction_check(
+        self,
+        interaction: discord.Interaction,
+    ) -> bool:
+        return interaction.user.id == self.author_id
+
+    async def on_check_failure(
+        self,
+        interaction: discord.Interaction,
+    ) -> None:
+        await interaction.response.send_message(
+            "Only the person who opened this leaderboard can change pages.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        emoji="⬅️",
+        style=discord.ButtonStyle.secondary,
+    )
+    async def previous_button(
+        self,
+        button: discord.ui.Button,
+        interaction: discord.Interaction,
+    ):
+        self.current_page -= 1
+        self._sync_buttons()
+        await interaction.response.edit_message(
+            embed=self.build_embed(),
+            view=self,
+        )
+
+    @discord.ui.button(
+        emoji="➡️",
+        style=discord.ButtonStyle.secondary,
+    )
+    async def next_button(
+        self,
+        button: discord.ui.Button,
+        interaction: discord.Interaction,
+    ):
+        self.current_page += 1
+        self._sync_buttons()
+        await interaction.response.edit_message(
+            embed=self.build_embed(),
+            view=self,
+        )
+
 
 class Comms(commands.Cog):
-    def __init__(self, bot):
+    def __init__(self, bot: discord.Bot):
         self.bot = bot
+        self.r6 = bot.r6data
+        self.cache = bot.r6cache
 
-    # Loader extensions commands.py/events.py
-    @commands.command()
-    @commands.check(commands.is_owner())
-    async def load(self, ctx):
-        await main.load()
-        await ctx.send("All cogs have been loaded.")
+    def _is_owner(self, ctx: discord.ApplicationContext) -> bool:
+        return ctx.author.id == self.bot.owner_id
 
-    # Kører opdaterings loopet
-    @commands.command(name="reload")
-    @commands.check_any(commands.is_owner())
-    async def reload(self, ctx):
-        print("🔄 Genindlæser botten...")
-        await main.update_roles()
-        print("✅ Bot genindlæst!")
-        await ctx.send("✅ Bot genindlæst!")
+    @staticmethod
+    def _is_admin(ctx: discord.ApplicationContext) -> bool:
+        permissions = getattr(ctx.author, "guild_permissions", None)
+        return bool(permissions and permissions.administrator)
 
-    # En admin command hvor admins af discord serveren ka fjerne folks link til botten hvis de snyder sig til højere rank end de er f.eks ved at linke sig til en pro spiller
-    @commands.command("remove")
-    @commands.check_any(commands.is_owner(), commands.has_permissions(administrator=True))
-    async def remove(self, ctx: commands.Context, member: discord.Member):
-        if member.bot:
-            await ctx.send("❌ Du kan ikke fjerne roller fra bots.")
+    @staticmethod
+    def _linked_member_count(guild: discord.Guild) -> int:
+        linked_ids = {
+            link["discord_id"]
+            for link in database.get_all_links()
+        }
+        return sum(
+            1
+            for member in guild.members
+            if not member.bot and member.id in linked_ids
+        )
+
+    async def _deny(self, ctx: discord.ApplicationContext) -> None:
+        await ctx.respond(
+            "You do not have permission to use this command.",
+            ephemeral=True,
+        )
+
+    @discord.slash_command(
+        name="load",
+        description="Load any bot cogs that are not loaded yet.",
+    )
+    async def load(self, ctx: discord.ApplicationContext):
+        if not self._is_owner(ctx):
+            await self._deny(ctx)
             return
 
-        user_id = member.id
-        global linked_users  # hvis linked_users er defineret globalt
-        if user_id in linked_users:
-            removed = linked_users.pop(user_id)
-            save_links()
-            await ctx.send(f"🗑️ Fjernede link til **{removed['ubiName']}**.")
-            print(f"🔗 {user_id} har fået sit link fjernet af {ctx.author.name}.")
+        loaded = []
+        for path in sorted(Path("cogs").glob("*.py")):
+            extension = f"cogs.{path.stem}"
+            if extension not in self.bot.extensions:
+                self.bot.load_extension(extension)
+                loaded.append(extension)
 
-            with open("linklogs.txt", "a") as log_file:
-                log_file.write(
-                    f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - {ctx.author.name} har fjernet link til {removed['ubiName']} | Discord ID: {member.id}\n")
+        message = ", ".join(loaded) if loaded else "All cogs are already loaded."
+        await ctx.respond(message, ephemeral=True)
 
-            # Fjern rank-roller hvis de findes
-            current_roles = [r for r in member.roles if r.name in RANK_NAMES]
-            if current_roles:
-                try:
-                    await member.remove_roles(*current_roles)
-                    print(f"🔄 Fjernede roller fra {member.display_name}")
-                except discord.Forbidden:
-                    await ctx.send("⚠️ Botten har ikke tilladelser til at fjerne roller fra dette medlem.")
-        else:
-            await ctx.send("⚠️ Denne bruger har ikke en linket account.")
+    @discord.slash_command(
+        name="reload",
+        description="Refresh the stats cache and update rank roles now.",
+    )
+    async def reload(self, ctx: discord.ApplicationContext):
+        if not self._is_owner(ctx):
+            await self._deny(ctx)
+            return
 
-    # Bruges af folk til at sende fejl rapport til bottens ejer f.eks "botten opdatere ikke korrekt"
-    @commands.command("bugreport")
-    async def bugreport(self, ctx, *, besked: str):
-        owner = await self.bot.fetch_user(self.bot.owner_id)
-
-        embed = discord.Embed(
-            title="⚠️ Bug Report!",
-            description=besked,
-            color=discord.Color.red()
+        await ctx.defer(ephemeral=True)
+        await self.bot.run_role_update()
+        await ctx.followup.send(
+            "Stats cache and rank roles have been updated.",
+            ephemeral=True,
         )
-        embed.set_thumbnail(url="https://cdn.discordapp.com/attachments/1088851944572993596/1365749929422618664/bad9c68f-d5a5-4b24-9fdc-4aaf73b39b58.png?ex=680e713d&is=680d1fbd&hm=3eafcb16ea8681ce53b7905f774331a978fbe969a887125244c9af33bea425db&")
-        embed.set_footer(text=f"Reportet af {ctx.author} (id: {ctx.author.id})")
+
+    @discord.slash_command(
+        name="addmoderator",
+        description="Give a Discord user access to the dashboard backend.",
+    )
+    @discord.option(
+        "user",
+        discord.User,
+        description="User who should become a bot moderator.",
+    )
+    async def addmoderator(
+        self,
+        ctx: discord.ApplicationContext,
+        user: discord.User,
+    ):
+        if not self._is_owner(ctx):
+            await self._deny(ctx)
+            return
+
+        database.add_bot_moderator(
+            discord_id=user.id,
+            discord_name=str(user),
+            added_by=ctx.author.id,
+        )
+        await ctx.respond(
+            f"**{user}** can now access the dashboard backend.",
+            ephemeral=True,
+        )
+
+    @discord.slash_command(
+        name="remove",
+        description="Fjern et medlems link",
+    )
+    @discord.guild_only()
+    @discord.option(
+        "member",
+        discord.Member,
+        description="Medlem hvis link skal fjernes @medlem",
+    )
+    async def remove(
+        self,
+        ctx: discord.ApplicationContext,
+        member: discord.Member,
+    ):
+        if not (self._is_owner(ctx) or self._is_admin(ctx)):
+            await self._deny(ctx)
+            return
+        if member.bot:
+            await ctx.respond(
+                "Du kan ik fjerne link fra en bot",
+                ephemeral=True,
+            )
+            return
+
+        removed = database.delete_link(member.id)
+        if removed is None:
+            await ctx.respond(
+                f"{member} har ik nogen linket konto",
+                ephemeral=True,
+            )
+            return
+
+        self._write_log(
+            f"{ctx.author} removed {removed['ubisoft_name']} "
+            f"| Discord ID: {member.id}"
+        )
+
+        rank_roles = [role for role in member.roles if role.name in RANK_NAMES]
+        if rank_roles:
+            try:
+                await member.remove_roles(
+                    *rank_roles,
+                    reason=f"Link fjernet af {ctx.author}",
+                )
+            except discord.Forbidden:
+                await ctx.respond(
+                    "Database linket blev fjernet men jeg ka ik fjerne "
+                    "medlemmets rank rolle",
+                    ephemeral=True,
+                )
+                return
+
+        await ctx.respond(
+            f"Fjernet linket til **{removed['ubisoft_name']}**.",
+            ephemeral=True,
+        )
+
+    @discord.slash_command(
+        name="bugreport",
+        description="Send a bug report to the bot owner.",
+    )
+    @discord.option("message", str, description="Describe the problem.")
+    async def bugreport(
+        self,
+        ctx: discord.ApplicationContext,
+        message: str,
+    ):
+        ticket = database.create_ticket(
+            reporter_id=ctx.author.id,
+            reporter_name=str(ctx.author),
+            guild_id=ctx.guild.id if ctx.guild else None,
+            guild_name=ctx.guild.name if ctx.guild else None,
+            message=message,
+        )
+        owner = await self.bot.fetch_user(self.bot.owner_id)
+        embed = discord.Embed(
+            title=f"Bug Report #{ticket['id']}",
+            description=message,
+            color=discord.Color.red(),
+        )
+        embed.set_footer(
+            text=f"Reported by {ctx.author} (ID: {ctx.author.id})"
+        )
 
         try:
             await owner.send(embed=embed)
-            await ctx.send("✅ Din bug report er blevet sendt! Tak fordi du hjælper med at forbedre botten.")
         except discord.Forbidden:
-            await ctx.send("❌ Der var en fejl med at sende din bug report.. prøv igen senere!")
-
-    # Sender en persons ingame stats når du skriver !stats <ubinavn>
-    @commands.command("stats")
-    async def stats(self, ctx, player: str):
-        lookup_url = f"https://r6.statsapi.net/profiles/lookup?displayName={player}&platform=uplay"
-        lookup_res = requests.get(url=lookup_url, headers=main.r6.apiHeaders)
-
-        lookup_data = lookup_res.json()
-        hsrate = str(lookup_data.get("headshotRate"))
-        rank = r6.fetch_rank(player)
-        get_image = f"https://static.stats.cc/siege/ranks/{rank}-small.webp"
-        level = lookup_data.get("level")
-        displayName = lookup_data.get("displayName")
-        kd = r6.kdRatio(player)
-        wr = r6.winRate(player)
-
-        HSrate = hsrate.split(".")[0].capitalize()
-
-        embedVar = discord.Embed(title=f"{displayName}", color=discord.Color.red())
-        embedVar.add_field(name=f"{displayName}'s rank er {rank}", value=f"", inline=True)
-        embedVar.add_field(name=f"Headshot rate: {HSrate}%", value=f"", inline=False)
-        embedVar.add_field(name=f"Winrate: {wr}", value=f"", inline=False)
-        embedVar.add_field(name=f"KD: {kd}", value=f"", inline=False)
-        embedVar.add_field(name=f"Account level: {level}", value=f"", inline=False)
-        embedVar.set_thumbnail(url=get_image)
-        await ctx.send(embed=embedVar)
-
-    # Bottens hjælp command
-    @commands.command("r6help")
-    async def r6_help(self, ctx):
-        embedVar = discord.Embed(title="Bot hjælp", color=discord.Color.red())
-        embedVar.add_field(name="!link <Din siege account>", value="Linker din siege account til botten så dine roller blir opdateret!", inline=True)
-        embedVar.add_field(name="!unlink", value="Fjerner dit link til botten så dine roller ik blir opdateret!", inline=True)
-        embedVar.add_field(name="!minrank", value="Sender din linkede account rank i chatten", inline=True)
-        embedVar.add_field(name="!bugreport <Buggen der skal reporteres>", value="Sender en besked til ejeren af botten angående fejl (MÅ IKKE MISBRUGES!)", inline=False)
-        embedVar.add_field(name="!stats <siege account>", value="Tjekker en spillers siege rank, bemærk den viser personens sæson max rank", inline=True)
-        await ctx.send(embed=embedVar)
-
-    # Commanden til at linke dig til botten, den gemmer i jsons/users.json, gemmer dit ubi navn discord navn og id
-    @commands.command(name="link")
-    async def link(self, ctx, username: str):
-        discord_id = str(ctx.author.id)
-
-    # Allerede linket
-        if discord_id in linked_users:
-            await ctx.send("⚠️ Du har allerede linket en konto.")
+            await ctx.respond(
+                "I could not send the bug report. Please try again later.",
+                ephemeral=True,
+            )
             return
 
-    # Hent PROFIL-ID fra API
-        profile_id = r6.fetch_profile(username)
-        if profile_id is None:
-            await ctx.send(f"⚠️ Vi kan ikke finde nogen konto med navnet **{username}**.")
+        await ctx.respond(
+            f"Your bug report was opened as ticket #{ticket['id']}.",
+            ephemeral=True,
+        )
+
+    @discord.slash_command(
+        name="stats",
+        description="Show Rainbow Six Siege stats for a player.",
+    )
+    @discord.option("player", str, description="Ubisoft account name.")
+    async def stats(
+        self,
+        ctx: discord.ApplicationContext,
+        player: str,
+    ):
+        await ctx.defer()
+        try:
+            summary = await self.cache.get_player_summary(player)
+            rank = await self.cache.get_rank(player)
+        except apiClass.R6DataError as error:
+            await ctx.followup.send(str(error), ephemeral=True)
             return
 
-    # Forhindrer samme Ubisoft-konto (profileId) i at blive linket flere gange
-        for uid, data in linked_users.items():
-            if data["ubiId"] == profile_id:
-                await ctx.send("⚠️ Denne Ubisoft-konto er allerede linket til en anden bruger.")
+        embed = discord.Embed(
+            title=summary["ubisoft_name"],
+            color=discord.Color.red(),
+        )
+        embed.add_field(name="Rank", value=rank["name"], inline=True)
+        embed.add_field(
+            name="Rank points",
+            value=rank["points"],
+            inline=True,
+        )
+        embed.add_field(name="KD", value=summary["kd"], inline=True)
+        embed.add_field(
+            name="Win/loss ratio",
+            value=summary["win_loss"],
+            inline=True,
+        )
+        embed.add_field(
+            name="Headshot accuracy",
+            value=summary["headshot_percentage"],
+            inline=True,
+        )
+        embed.add_field(
+            name="Matches",
+            value=summary["matches"],
+            inline=True,
+        )
+        if rank["image_url"]:
+            embed.set_thumbnail(url=rank["image_url"])
+        await ctx.followup.send(embed=embed)
+
+    async def _fetch_leaderboard_entries(
+        self,
+        linked_members: list[tuple[discord.Member, dict]],
+        category: str,
+    ) -> tuple[list[dict], int]:
+        queue = asyncio.Queue()
+        for member, link in linked_members:
+            queue.put_nowait((member, link))
+
+        entries = []
+        failed_count = 0
+
+        async def worker() -> None:
+            nonlocal failed_count
+            while True:
+                try:
+                    member, link = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+
+                entry = {
+                    "member": member,
+                    "ubisoft_name": self.cache.get_link_name(link),
+                    "rank_name": "Unavailable",
+                    "points": None,
+                    "kd": None,
+                    "failed": False,
+                }
+                include_entry = False
+                try:
+                    if category == "kd":
+                        summary = await self.cache.get_link_summary(link)
+                        entry["ubisoft_name"] = summary["ubisoft_name"]
+                        entry["kd"] = _number(summary["kd"])
+                        include_entry = True
+                    else:
+                        rank = await self.cache.get_link_rank(link)
+                        points = _number(rank["points"])
+                        if points is not None and points > 0:
+                            entry["rank_name"] = str(rank["name"])
+                            entry["points"] = points
+                            include_entry = True
+                except apiClass.R6DataError as error:
+                    entry["failed"] = True
+                    failed_count += 1
+                    print(
+                        f"Could not fetch {category} leaderboard stats for "
+                        f"{link['ubisoft_name']}: {error}"
+                    )
+                finally:
+                    if include_entry:
+                        entries.append(entry)
+                    queue.task_done()
+
+        worker_count = min(
+            LEADERBOARD_CONCURRENCY,
+            len(linked_members),
+        )
+        await asyncio.gather(*(worker() for _ in range(worker_count)))
+        _sort_leaderboard_entries(entries, category)
+        return entries, failed_count
+
+    @discord.slash_command(
+        name="leaderboard",
+        description="Show linked players ranked by rank points or KD.",
+    )
+    @discord.guild_only()
+    @discord.option(
+        "category",
+        str,
+        description="Choose whether to sort the leaderboard by rank or KD.",
+        choices=[
+            discord.OptionChoice("Rank", "rank"),
+            discord.OptionChoice("KD", "kd"),
+        ],
+        default="rank",
+    )
+    async def leaderboard(
+        self,
+        ctx: discord.ApplicationContext,
+        category: str = "rank",
+    ):
+        guild = ctx.guild
+        if guild is None:
+            await ctx.respond(
+                "This command can only be used in a server.",
+                ephemeral=True,
+            )
+            return
+        settings = database.get_guild_settings(guild.id, guild.name)
+        if not settings["leaderboard_enabled"]:
+            await ctx.respond(
+                "The leaderboard is disabled for this server.",
+                ephemeral=True,
+            )
+            return
+
+        await ctx.defer()
+        links_by_discord_id = {
+            link["discord_id"]: link
+            for link in database.get_all_links()
+        }
+        linked_members = [
+            (member, links_by_discord_id[member.id])
+            for member in guild.members
+            if not member.bot and member.id in links_by_discord_id
+        ]
+        if not linked_members:
+            await ctx.followup.send(
+                "No linked users were found in this server."
+            )
+            return
+
+        entries, failed_count = await self._fetch_leaderboard_entries(
+            linked_members,
+            category,
+        )
+        if not entries:
+            if category == "rank":
+                await ctx.followup.send(
+                    "No linked users with rank points were found in this server."
+                )
+            else:
+                await ctx.followup.send(
+                    "No cached leaderboard stats were found in this server."
+                )
+            return
+
+        view = LeaderboardView(
+            author_id=ctx.author.id,
+            guild_name=guild.name,
+            category=category,
+            entries=entries,
+            failed_count=failed_count,
+        )
+        await ctx.followup.send(
+            embed=view.build_embed(),
+            view=view if view.page_count > 1 else None,
+            wait=True,
+        )
+
+    @discord.slash_command(
+        name="r6help",
+        description="Show the bot's slash commands.",
+    )
+    async def r6_help(self, ctx: discord.ApplicationContext):
+        embed = discord.Embed(
+            title="R6 Bot Help",
+            color=discord.Color.red(),
+        )
+        embed.add_field(
+            name="/link username",
+            value="Link your Ubisoft account.",
+            inline=False,
+        )
+        embed.add_field(
+            name="/unlink",
+            value="Remove your linked account.",
+            inline=False,
+        )
+        embed.add_field(
+            name="/minrank",
+            value="Show the rank for your linked account.",
+            inline=False,
+        )
+        embed.add_field(
+            name="/stats player",
+            value="Show a player's current stats.",
+            inline=False,
+        )
+        embed.add_field(
+            name="/leaderboard [category]",
+            value="Rank linked server members by rank points or KD.",
+            inline=False,
+        )
+        embed.add_field(
+            name="/bugreport message",
+            value="Send a problem report to the owner.",
+            inline=False,
+        )
+        await ctx.respond(embed=embed, ephemeral=True)
+
+    @discord.slash_command(
+        name="link",
+        description="Link your Discord user to a Ubisoft account.",
+    )
+    @discord.guild_only()
+    @discord.option("username", str, description="Your Ubisoft account name.")
+    async def link(
+        self,
+        ctx: discord.ApplicationContext,
+        username: str,
+    ):
+        if database.get_link(ctx.author.id):
+            await ctx.respond(
+                "You have already linked an account.",
+                ephemeral=True,
+            )
+            return
+
+        guild = ctx.guild
+        settings = None
+        if guild is not None:
+            settings = database.get_guild_settings(guild.id, guild.name)
+            linked_count = self._linked_member_count(guild)
+            linked_limit = int(settings["effective_linked_user_limit"])
+            if linked_count >= linked_limit:
+                plan_name = "premium" if settings["is_premium"] else "free"
+                await ctx.respond(
+                    "This server has reached its "
+                    f"{plan_name} linked-user limit "
+                    f"({linked_limit}). Upgrade from the dashboard "
+                    "to add more linked users.",
+                    ephemeral=True,
+                )
                 return
 
-    # GEM PROFIL-ID (det stabile ID)
-        linked_users[discord_id] = {
-            "ubiId": profile_id
-        }
-
-        save_links()
-
-        print(f"🔗 {ctx.author} ({discord_id}) har linket Ubisoft ID {profile_id}")
-
-        with open("linklogs.txt", "a") as log_file:
-            log_file.write(
-                f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - "
-                f"{ctx.author} linkede {username} | Ubisoft ID: {profile_id}\n"
-            )
-
-        await ctx.send("✅ Din Ubisoft-konto er nu linket korrekt!")
-
-    # Nickname er OK at sætte til displayName (kosmetisk)
+        await ctx.defer(ephemeral=True)
         try:
-            await ctx.author.edit(nick=username)
-        except:
-            pass
-
-
-    # Fjerner dit link til botten
-    @commands.command(name="unlink")
-    async def unlink(self, ctx):
-        discord_id = str(ctx.author.id)
-
-        # Tjek om brugeren er linket
-        if discord_id not in linked_users:
-            await ctx.send("⚠️ Du har ikke linket nogen konto.")
+            account = await self.r6.resolve_account(username)
+            link = database.create_link(
+                discord_id=ctx.author.id,
+                discord_name=str(ctx.author),
+                ubisoft_id=account["ubisoft_id"],
+                ubisoft_name=account["ubisoft_name"],
+                platform=account["platform"],
+            )
+            self.cache.store_full_stats(link, account["payload"])
+        except database.LinkAlreadyExistsError:
+            await ctx.followup.send(
+                "You have already linked an account.",
+                ephemeral=True,
+            )
+            return
+        except database.UbisoftAccountAlreadyLinkedError:
+            await ctx.followup.send(
+                "This Ubisoft account is already linked to another user.",
+                ephemeral=True,
+            )
+            return
+        except apiClass.R6DataError as error:
+            await ctx.followup.send(str(error), ephemeral=True)
             return
 
-        removed = linked_users.pop(discord_id)  # fjern data
-        save_links()
+        self._write_log(
+            f"{ctx.author} linked {account['ubisoft_name']} "
+            f"| Ubisoft ID: {account['ubisoft_id']}"
+        )
 
-        ubi = removed["ubiId"]
-        user = ctx.author
+        if settings is None or settings["nickname_sync_enabled"]:
+            try:
+                await ctx.author.edit(nick=account["ubisoft_name"])
+            except (discord.Forbidden, discord.HTTPException):
+                pass
 
-        await ctx.send(f"🗑️ Fjernede link til **{ubi}**.")
-        print(f"🔗 {user} fjernede link ({ubi}).")
+        await ctx.followup.send(
+            f"Your Ubisoft account **{account['ubisoft_name']}** is now linked.",
+            ephemeral=True,
+        )
 
-        # Log
-        with open("linklogs.txt", "a") as log_file:
-            log_file.write(
-                f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - {user} fjernede link til {ubi} | Discord ID: {discord_id}\n"
+    @discord.slash_command(
+        name="unlink",
+        description="Remove your linked Ubisoft account.",
+    )
+    @discord.guild_only()
+    async def unlink(self, ctx: discord.ApplicationContext):
+        removed = database.delete_link(ctx.author.id)
+        if removed is None:
+            await ctx.respond(
+                "You have not linked an account.",
+                ephemeral=True,
             )
+            return
 
-        # Fjern roller
-        rank_roles = [r for r in user.roles if r.name in RANK_NAMES]
+        self._write_log(
+            f"{ctx.author} removed {removed['ubisoft_name']} "
+            f"| Discord ID: {ctx.author.id}"
+        )
+
+        rank_roles = [
+            role for role in ctx.author.roles if role.name in RANK_NAMES
+        ]
         if rank_roles:
             try:
-                await user.remove_roles(*rank_roles)
-                print(f"🔄 Fjernede rank-roller fra {user.display_name}")
+                await ctx.author.remove_roles(
+                    *rank_roles,
+                    reason="Ubisoft account unlinked",
+                )
             except discord.Forbidden:
-                print(f"⚠️ Bot mangler perms til at fjerne roller fra {user.display_name}")
+                pass
 
-        # Reset nickname (fail-safe)
-        try:
-            await user.edit(nick=None)
-            print(f"🔄 Reset nickname for {user.display_name}")
-        except:
-            print("⚠️ Kunne ikke ændre nickname (mangler perms)")
+        if ctx.guild is None or database.get_guild_settings(
+            ctx.guild.id,
+            ctx.guild.name,
+        )["nickname_sync_enabled"]:
+            try:
+                await ctx.author.edit(nick=None)
+            except (discord.Forbidden, discord.HTTPException):
+                pass
 
-    # Sender din egen rank i Rainbow six siege
-    @commands.command("minrank")
-    async def minrank(self, ctx):
-        user_id = str(ctx.author.id)
-        try:
-            if user_id in linked_users:
+        await ctx.respond(
+            f"Removed the link to **{removed['ubisoft_name']}**.",
+            ephemeral=True,
+        )
 
-                lookup_url = f"https://r6.statsapi.net/profiles/{linked_users[user_id]['ubiId']}"
-
-                lookup_res = requests.get(url=lookup_url, headers=main.r6.apiHeaders)
-
-                lookup_data = lookup_res.json()
-
-                rank = r6.fetch_rank_from_id(linked_users[user_id]["ubiId"])
-                get_image = f"https://static.stats.cc/siege/ranks/{rank}-small.webp"
-                displayName = lookup_data.get("displayName")
-
-                embedVar = discord.Embed(title="Din rank", colour=discord.Colour.red())
-                embedVar.add_field(name=f"{displayName}'s rank er {rank}", value=f"", inline=True)
-                embedVar.set_thumbnail(url=get_image)
-                await ctx.send(embed=embedVar)
-            else:
-                await ctx.send("⚠️ Du har ikke linket nogen konto.")
-        except Exception as e:
-            print(f"Der skete en fejl {e}")
-
-    @commands.command(name="checkban")
-    @commands.check_any(commands.is_owner(), commands.has_permissions(administrator=True), commands.has_role(1154730280104509502))
-    async def checkban(self, ctx, member: discord.Member):
-        user_data = linked_users.get(str(member.id))
-        if not user_data:
-            await ctx.send("⚠️ Denne bruger har ikke linket en Ubisoft konto.")
-
-        ubi_Name = user_data["ubiId"]
-        ban = r6.getBans(ubi_Name)
-        if not ban:
-            await ctx.send(f"✅ **{member.display_name}** har ingen registrerede bans.")
+    @discord.slash_command(
+        name="minrank",
+        description="Show your linked account's rank.",
+    )
+    async def minrank(self, ctx: discord.ApplicationContext):
+        link = database.get_link(ctx.author.id)
+        if link is None:
+            await ctx.respond(
+                "You have not linked an account.",
+                ephemeral=True,
+            )
             return
 
-        status = "AKTIV" if ban["active"] else "UDLØBET"
-        
-        embedvar = discord.Embed(title=f"Ban status for {member.display_name}", color=discord.Color.red())
-        embedvar.add_field(name="Grund", value=ban["reason"], inline=False)
-        embedvar.add_field(name="Status", value=status, inline=False)
-        embedvar.set_thumbnail(url="https://cdn.discordapp.com/attachments/1365706183645593711/1500841447543537875/banhammer.jpg?ex=69f9e705&is=69f89585&hm=043def4b4cbf357d1803231151bc9c25c29f5809f7a56796e8b667dba9055d90&")
-        await ctx.send(embed=embedvar)
-    
-    @commands.command(name="offswitch")
-    @commands.check_any(commands.is_owner())
-    async def offswitch(self, ctx, args):
-        global off
-        if args.lower() == "on":
-            with open("jsons/offswitch.json", "w") as f:
-                json.dump({"offswitch": True}, f, indent=4)
-            await ctx.send("⛔ Offswitch er nu **AKTIVERET**. Opdatering af roller er deaktiveret.")
-            print("⛔ Offswitch er nu AKTIVERET. Opdatering af roller er deaktiveret.")
-        elif args.lower() == "off":
-            with open("jsons/offswitch.json", "w") as f:
-                json.dump({"offswitch": False}, f, indent=4)            
-            await ctx.send("✅ Offswitch er nu **DEAKTIVERET**. Opdatering af roller er aktiveret.")
-            print("✅ Offswitch er nu DEAKTIVERET. Opdatering af roller er aktiveret.")
-        else:
-            await ctx.send("⚠️ Ugyldigt argument. Brug `!offswitch on` eller `!offswitch off`.")
+        await ctx.defer()
+        try:
+            rank = await self.cache.get_link_rank(link, allow_api=False)
+        except apiClass.R6DataError as error:
+            await ctx.followup.send(str(error), ephemeral=True)
+            return
+
+        embed = discord.Embed(
+            title=f"{link['ubisoft_name']}'s Rank",
+            color=discord.Color.red(),
+        )
+        embed.add_field(name="Rank", value=rank["name"], inline=True)
+        embed.add_field(
+            name="Rank points",
+            value=rank["points"],
+            inline=True,
+        )
+        if rank["image_url"]:
+            embed.set_thumbnail(url=rank["image_url"])
+        await ctx.followup.send(embed=embed)
+
+    @discord.slash_command(
+        name="checkban",
+        description="Check bans for a member's linked account.",
+    )
+    @discord.guild_only()
+    @discord.option(
+        "member",
+        discord.Member,
+        description="Member whose account should be checked.",
+    )
+    async def checkban(
+        self,
+        ctx: discord.ApplicationContext,
+        member: discord.Member,
+    ):
+        role_ids = {role.id for role in getattr(ctx.author, "roles", [])}
+        settings = database.get_guild_settings(ctx.guild.id, ctx.guild.name)
+        ban_check_role_id = settings["ban_check_role_id"] or BAN_CHECK_ROLE_ID
+        allowed = (
+            self._is_owner(ctx)
+            or self._is_admin(ctx)
+            or ban_check_role_id in role_ids
+        )
+        if not allowed:
+            await self._deny(ctx)
+            return
+
+        link = database.get_link(member.id)
+        if link is None:
+            await ctx.respond(
+                "This member has not linked a Ubisoft account.",
+                ephemeral=True,
+            )
+            return
+
+        await ctx.defer()
+        try:
+            ban = await self.cache.get_link_ban(link)
+        except apiClass.R6DataError as error:
+            await ctx.followup.send(str(error), ephemeral=True)
+            return
+
+        if ban is None:
+            await ctx.followup.send(
+                f"**{member.display_name}** has no registered bans."
+            )
+            return
+
+        embed = discord.Embed(
+            title=f"Ban status for {member.display_name}",
+            color=(
+                discord.Color.red()
+                if ban["active"]
+                else discord.Color.green()
+            ),
+        )
+        embed.add_field(
+            name="Reason",
+            value=ban["reason"],
+            inline=False,
+        )
+        embed.add_field(
+            name="Status",
+            value="Active" if ban["active"] else "Udløbet",
+            inline=False,
+        )
+        await ctx.followup.send(embed=embed)
+
+    @staticmethod
+    def _write_log(message: str) -> None:
+        with open("linklogs.txt", "a", encoding="utf-8") as log_file:
+            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            log_file.write(f"{timestamp} - {message}\n")
 
 
-r6 = apiClass.r6api(apiKey)
-
-
-async def setup(bot):
-    await bot.add_cog(Comms(bot))
+def setup(bot: discord.Bot):
+    bot.add_cog(Comms(bot))
